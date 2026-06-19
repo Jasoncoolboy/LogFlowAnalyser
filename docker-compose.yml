@@ -1,0 +1,13 @@
+version: '3.8'
+
+services:
+  log-analyzer:
+    build: .
+    container_name: log-flow-analyzer
+    stdin_open: true
+    tty: true
+    volumes:
+      - "C:\\Users\\james.handery\\Downloads\\prodLogFiles:/logs"
+      - ./log_index_data:/db
+    # Default: auto-detects existing index, skips re-indexing on restart
+    command: ["/logs"]
