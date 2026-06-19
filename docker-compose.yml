@@ -7,7 +7,12 @@ services:
     stdin_open: true
     tty: true
     volumes:
-      - "C:\\Users\\james.handery\\Downloads\\prodLogFiles:/logs"
+      # Replace the left-hand path with the absolute path to your local log folder.
+      # Examples:
+      #   Linux/macOS : - /home/youruser/logs:/logs
+      #   Windows     : - C:\Users\youruser\logs:/logs
+      - /path/to/your/logs:/logs
       - ./log_index_data:/db
-    # Default: auto-detects existing index, skips re-indexing on restart
+    # Default: auto-detects existing index, skips re-indexing on restart.
+    # Add --reindex to force a full rebuild: command: ["/logs", "--reindex"]
     command: ["/logs"]

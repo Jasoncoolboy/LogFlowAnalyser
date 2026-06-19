@@ -1,0 +1,40 @@
+# ─── Maven build output ─────────────────────────────────────────────────────
+target/
+*.jar
+*.war
+*.ear
+*.class
+
+# ─── Maven wrapper ───────────────────────────────────────────────────────────
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+
+# ─── RocksDB index data (generated at runtime, never commit) ────────────────
+log_index_data/
+
+# ─── Log files (input data, not source code) ────────────────────────────────
+*.log
+*.txt.log
+logs/
+
+# ─── IDE / Editor files ──────────────────────────────────────────────────────
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.DS_Store
+Thumbs.db
+
+# ─── OS generated ────────────────────────────────────────────────────────────
+desktop.ini
+ehthumbs.db
+
+# ─── Environment / secrets ───────────────────────────────────────────────────
+.env
+*.env.local
