@@ -1,0 +1,258 @@
+{
+  "GLOBAL_IGNORE_PATTERNS": [
+    "worklist-detail",
+    "CustomLoanApplicationCaseRepositoryImpl",
+    "totalCount",
+    "andClause generated from function",
+    "Final query :",
+    "REST request to get Loan Application Case Worklist Detail"
+  ],
+  "caseNo": {
+    "expand": true,
+    "min_digits": 7,
+    "max_digits": 7,
+    "patterns": [
+      "(?:case\\s*No:|caseNo=|\\\"caseNo\\\"\\s*:\\s*\\\")(\\d+)",
+      "caseID:\\s*\\[(\\d+)\\]",
+      "\\b/applications/(\\d+)\\b",
+      "\\b/hpf/applications/(\\d+)\\b",
+      "\\b/api/spekar-request-report/(\\d+)/",
+      "Request to get (?:HPF )?LoanApplicationCase\\s*:\\s*(\\d{7})",
+      "REST request to get Loan Application Case by case No:\\s*(\\d{7})",
+      "\\bP_CASE_NO=(\\d{7})\\b",
+      "\\b/financing-application/task/(?:PF|HPF|HF)/(?:complete|claim-and-start)/(\\d{7})/",
+      "\\b/financing-keep-details/(\\d{7})\\b",
+      "\"caseNo\"\\s*:\\s*\"(\\d{7})\""
+    ]
+  },
+  "loanId": {
+    "expand": false,
+    "patterns": [
+      "\\bloanApplicationCaseId=([0-9a-fA-F-]{36})\\b",
+      "\\\"loanApplicationCaseId\\\"\\s*:\\s*\\\"([0-9a-fA-F-]{36})\\\"",
+      "REST request to get LoanApplicationChecklist by case Id\\s*:\\s*([0-9a-fA-F-]{36})",
+      "Request to get financing keep details\\s*:\\s*([0-9a-fA-F-]{36})"
+    ]
+  },
+  "applicationNo": {
+    "expand": true,
+    "patterns": [
+      "\"applicationNo\"\\s*:\\s*\"([0-9A-Za-z-]{10,30})\"",
+      "\\bapplicationNo=([0-9A-Za-z-]{10,30})\\b"
+    ]
+  },
+  "cifNo": {
+    "expand": true,
+    "patterns": [
+      "\"cifNo\"\\s*:\\s*\"(\\d{12,18})\"",
+      "\\bcifNo=(\\d{12,18})\\b"
+    ]
+  },
+  "idNumber": {
+    "expand": true,
+    "patterns": [
+      "\"idNumber\"\\s*:\\s*\"(\\d{12})\"",
+      "\\bidNumber=(\\d{12})\\b"
+    ]
+  },
+  "applicantIC": {
+    "expand": true,
+    "patterns": [
+      "\"applicantIC\"\\s*:\\s*\"(\\d{12})\"",
+      "\\bapplicantIC=(\\d{12})\\b"
+    ]
+  },
+  "accountNumber": {
+    "expand": false,
+    "patterns": [
+      "\"accountNumber\"\\s*:\\s*\"(\\d{10,20})\"",
+      "\\baccountNumber=(\\d{10,20})\\b"
+    ]
+  },
+  "offerLetterId": {
+    "expand": true,
+    "patterns": [
+      "\"offerLetterId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"",
+      "\\bofferLetterId=([0-9a-fA-F-]{36})\\b"
+    ]
+  },
+  "membershipNo": {
+    "expand": false,
+    "patterns": [
+      "\"membershipNo\"\\s*:\\s*\"([^\"]+)\"",
+      "\\bmembershipNo=([^,\\s)]+)\\b"
+    ]
+  },
+  "processId": {
+    "expand": false,
+    "patterns": [
+      "\\bprocessInstanceId=(\\d+)\\b",
+      "\\\"processInstanceId\\\"\\s*:\\s*(\\d+)"
+    ]
+  },
+  "taskId": {
+    "expand": false,
+    "patterns": [
+      "\\btaskId=(\\d+)\\b",
+      "\\\"taskId\\\"\\s*:\\s*(\\d+)"
+    ]
+  },
+  "applicantId": {
+    "expand": false,
+    "patterns": [
+      "\\bapplicationApplicantId=([0-9a-fA-F-]{36})\\b",
+      "\\\"applicationApplicantId\\\"\\s*:\\s*\\\"([0-9a-fA-F-]{36})\\\"",
+      "\"applicantId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"",
+      "Request to find one by id:\\s*([0-9a-fA-F-]{36})",
+      "financingCreditReport by applicant ID\\s*::\\s*\\[([0-9a-fA-F-]{36})\\]"
+    ]
+  },
+  "financingCreditReportId": {
+    "expand": false,
+    "patterns": [
+      "financing\\s+credit\\s+report\\s+id\\s*[:=]\\s*([0-9a-fA-F-]{36})",
+      "\\bfinancingCreditReportId\\s*[:=]\\s*([0-9a-fA-F-]{36})\\b",
+      "reportID:\\s*\\[([0-9a-fA-F-]{36})\\]",
+      "Request to get FinancingCreditReport\\s*:\\s*([0-9a-fA-F-]{36})",
+      "\\b/spekar-request-report/\\d+/([0-9a-fA-F-]{36})",
+      "\\b/hpf/spekar-request-report/\\d+/([0-9a-fA-F-]{36})",
+      "\\b/api/spekar-request-report/\\d+/([0-9a-fA-F-]{36})"
+    ]
+  },
+  "branchId": {
+    "expand": false,
+    "patterns": [
+      "Current branches accessible by user:\\s*\\[([^\\]]+)\\]"
+    ]
+  },
+  "crNumber": {
+    "expand": false,
+    "patterns": [
+      "\\bCR\\s+(\\d+)\\b"
+    ]
+  },
+  "checklistId": {
+    "expand": false,
+    "patterns": [
+      "Save Checklist Items\\s+([0-9a-fA-F-]{36})",
+      "LoanApplicationChecklist\\s*:\\s*([0-9a-fA-F-]{36})",
+      "\\[fos\\] Save Checklist Items\\s+([0-9a-fA-F-]{36})",
+      "LoanApplicationChecklist\\(id=([0-9a-fA-F-]{36})",
+      "Request to get LoanApplicationChecklist\\s*:\\s*([0-9a-fA-F-]{36})"
+    ]
+  },
+  "genericUuid": {
+    "expand": false,
+    "enabled": false,
+    "dynamic_key": true,
+    "patterns": [
+      "(?:(?:\"|')?([A-Za-z0-9_]+)(?:\"|')?\\s*[:=/]\\s*)?(?:\"|')?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\"|')?\\b"
+    ]
+  },
+  "loanApplicationId": {
+    "expand": false,
+    "patterns": [
+      "\"loanApplicationId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"",
+      "\\bloanApplicationId=([0-9a-fA-F-]{36})\\b"
+    ]
+  },
+  "financingId": {
+    "expand": false,
+    "patterns": [
+      "\"financingId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"",
+      "\\bfinancingId=([0-9a-fA-F-]{36})\\b"
+    ]
+  },
+  "employmentInfoId": {
+    "expand": false,
+    "patterns": [
+      "\"employmentInfoId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"",
+      "\\bemploymentInfoId=([0-9a-fA-F-]{36})\\b"
+    ]
+  },
+  "actionStepCode": {
+    "expand": false,
+    "patterns": [
+      "\\bactionStepCode=(PF|HPF|HF|CF|RF)\\d{3,4}\\b",
+      "\\bP_ACTION_STEP_CODE=(PF|HPF|HF|CF|RF)\\d{3,4}\\b",
+      "\"actionStepCode\"\\s*:\\s*\"((?:PF|HPF|HF|CF|RF)\\d{3,4})\""
+    ]
+  },
+  "jbpmTaskId": {
+    "expand": false,
+    "patterns": [
+      "\\b/financing-application/task/(?:PF|HPF|HF)/(?:complete|claim-and-start)/\\d{7}/(\\d{6,10})\\b",
+      "\\btaskId=(\\d{6,10})\\b"
+    ]
+  },
+  "attachmentId": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "\\b/attachment/downloadAttachment/([0-9a-fA-F-]{36})\\b",
+      "\\b/checklist/attachments/([0-9a-fA-F-]{36})\\b"
+    ]
+  },
+  "checklistItemId": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "ChecklistItemDTO\\(id=([0-9a-fA-F-]{36})",
+      "\"checklistItemName\"[^]]*\"id\":\"([0-9a-fA-F-]{36})\""
+    ]
+  },
+  "userId": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "UserDTO\\s*:\\s*\\{\"id\":\"([0-9a-fA-F-]{36})\""
+    ]
+  },
+  "organizationId": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "\"organizationId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"",
+      "Child IDs Organization \\[[^\\]]+\\]"
+    ]
+  },
+  "username": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "username login ([^ ]+)",
+      "createdBy=([^,)]+)",
+      "username=StringFilter \\[contains=([^,]+)"
+    ]
+  },
+  "reportCode": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "\"reportCode\":\"([^\"]+)\""
+    ]
+  },
+  "lookupCode": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "\"code\":\"([^\"]+)\""
+    ]
+  },
+  "correlationId": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "\\bcorrelationId=([0-9a-fA-F-]{36})\\b",
+      "\"correlationId\"\\s*:\\s*\"([0-9a-fA-F-]{36})\""
+    ]
+  },
+  "traceId": {
+    "expand": false,
+    "enabled": false,
+    "patterns": [
+      "\\btraceId=([a-f0-9]{32})\\b",
+      "\"traceId\"\\s*:\\s*\"([a-f0-9]{32})\""
+    ]
+  }
+}

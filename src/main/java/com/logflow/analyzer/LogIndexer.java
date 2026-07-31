@@ -3,7 +3,6 @@ package com.logflow.analyzer;
 import org.rocksdb.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
@@ -16,20 +15,25 @@ import java.util.regex.*;
  *
  *  A) Timestamp lines (standard format):
  *       2026-06-09 09:10:30,430  INFO  [Default Executor-thread-127]  Logger: Message
- *     → Scanned for UUIDs, numeric IDs, and application numbers.
- *       Stored as  id → "filename:byteOffset"
+ *     For non-http_request files, each such line also feeds three additional
+ *     namespaces (see below): the thread-history index, the named/typed ID
+ *     index, and the free-text token index.
  *
  *  B) Multi-line ResponseLogging continuation lines (los-log format):
  *       The line immediately after "ResponseLogging: " is blank.
  *       Subsequent lines carry:  "===== Response =====" / "Headers:" / "Body:" / JSON body
  *     → Structural noise lines skipped entirely.
- *     → Body content lines (e.g. case-list JSON) are scanned for IDs, but
- *       stored with the PARENT ResponseLogging timestamp's byte offset so that
- *       TraceReconstructor reads the right thread/timestamp context.
+ *     → Body content lines (e.g. case-list JSON) are scanned for IDs (both the
+ *       generic pattern and named/typed patterns), but stored with the PARENT
+ *       ResponseLogging timestamp's byte offset so TraceReconstructor reads the
+ *       right thread/timestamp context.
  *
  *  C) http_request logs (special treatment, unchanged from before):
  *     → "Before request [" lines skipped (duplicates).
- *     → For REQUEST DATA lines: only the URL portion is scanned.
+ *     → For REQUEST DATA lines: only the URL portion is scanned for the generic
+ *       ID pattern. Thread/typed-ID/token indexing is deliberately skipped for
+ *       this file type (absent from real usage today, and its 2KB user-JSON
+ *       blob per request would otherwise flood the token index for no benefit).
  *
  * NOISE FILTERS applied during indexing:
  *   1. Unix epoch timestamps  \b1[5-9]\d{8}\b   (e.g. 1780966718 from UserDTO dates)
@@ -39,15 +43,33 @@ import java.util.regex.*;
  *   5. ResponseLogging structural lines: "===== Response =====", "Headers:", "Body:",
  *      "  Request-Type:", "  X-Total-Count:", "  Link:"
  *
- * ID PATTERNS (ID_PATTERN):
- *   • Standard UUID        [a-f0-9]{8}-{4}-{4}-{4}-{12}
- *   • Numeric ID           \b\d{6,15}\b            (case no, IC no, CIF no, etc.)
- *   • Application number   \b\d{9}[A-Z]\d{10}\b   (e.g. 008202662C4000001305)
+ * ID PATTERNS:
+ *   • Generic (ID_PATTERN, unchanged) — UUID | 6-15 digit number | application
+ *     number — feeds the bare-value "V" namespace only, a strict superset of
+ *     today's recall regardless of what named types exist.
+ *   • Named/typed (IdExtractor, config-driven, see id-patterns.json) — feeds
+ *     both the "V" namespace (deduplicated against the generic pass) and the
+ *     "T" (typed) namespace, enabling safe chain expansion across many more ID
+ *     types than the old UUID/application-number-only expansion, without
+ *     cross-type collisions.
+ *
+ * ROCKSDB KEY NAMESPACES — every key is "&lt;TAG&gt;&lt;SEP&gt;..." where SEP
+ * (0x1F, ASCII Unit Separator) never appears in log-derived text, so no tag can
+ * ever be a byte-prefix of another:
+ *   V&lt;SEP&gt;value              -&gt; bare-value lookup (today's UX, unchanged)
+ *   T&lt;SEP&gt;type&lt;SEP&gt;value      -&gt; typed lookup for safe chain expansion
+ *   TH&lt;SEP&gt;threadName          -&gt; full cross-file thread history
+ *   TOK&lt;SEP&gt;token              -&gt; free-text token postings
+ *   SV                        -&gt; schema version marker (migration guard)
+ * The per-file manifest used for incremental indexing (namespace "MF") lives in
+ * {@link SourceFileManifest}. Postings values keep the existing
+ * "file:offset,file:offset,..." CSV format regardless of namespace, so all
+ * existing parsing in TraceReconstructor is untouched.
  */
 public class LogIndexer {
 
     // ──────────────────────────────────────────────────────────────────────
-    //  ID extraction pattern
+    //  Generic ID extraction pattern — feeds the bare-value "V" namespace only
     // ──────────────────────────────────────────────────────────────────────
     private static final Pattern ID_PATTERN = Pattern.compile(
         "([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})" +  // UUID
@@ -72,17 +94,6 @@ public class LogIndexer {
 
     // ──────────────────────────────────────────────────────────────────────
     //  Multi-line ResponseLogging: structural lines to skip entirely
-    //
-    //  These are the fixed lines emitted by Spring's ResponseLogging filter
-    //  in los-log files. They carry no IDs and no thread context.
-    //
-    //  Example multi-line response block:
-    //    2026-06-09 09:10:29,763 DEBUG [thread-135] ResponseLogging:    ← timestamp line
-    //    ===== Response =====                                            ← SKIP
-    //    Headers:                                                        ← SKIP
-    //      Request-Type: GET                                             ← SKIP
-    //    Body:                                                           ← SKIP
-    //    [{...JSON with caseNo, UUIDs, etc...}]                         ← SCAN (use parent offset)
     // ──────────────────────────────────────────────────────────────────────
     private static final Set<String> RESPONSE_BLOCK_NOISE_EXACT = Set.of(
         "===== Response =====",
@@ -97,8 +108,35 @@ public class LogIndexer {
 
     private static final int BATCH_FLUSH_THRESHOLD = 100_000;
 
-    private final RocksDB       db;
-    private final WriteOptions  writeOptions;
+    // ──────────────────────────────────────────────────────────────────────
+    //  RocksDB key namespaces
+    // ──────────────────────────────────────────────────────────────────────
+    // Built from a hex literal (not a char literal/escape) so no raw control
+    // byte or escaping ambiguity can ever land in this source file.
+    private static final char NS_SEP = (char) 0x1F;
+
+    private static final String NS_VALUE  = "V";
+    private static final String NS_TYPED  = "T";
+    private static final String NS_THREAD = "TH";
+    private static final String NS_TOKEN  = "TOK";
+
+    private static final String CURRENT_SCHEMA_VERSION = "2";
+    private static final byte[] SCHEMA_VERSION_KEY = "SV".getBytes(StandardCharsets.UTF_8);
+
+    private static String vKey(String value)              { return NS_VALUE + NS_SEP + value; }
+    private static String tKey(String type, String value) { return NS_TYPED + NS_SEP + type + NS_SEP + value; }
+    private static String thKey(String thread)             { return NS_THREAD + NS_SEP + thread; }
+    private static String tokKey(String token)             { return NS_TOKEN + NS_SEP + token; }
+
+    // ──────────────────────────────────────────────────────────────────────
+    //  Fields
+    // ──────────────────────────────────────────────────────────────────────
+    private RocksDB db; // not final: ensureSchemaCompatible() may destroy+reopen it
+    private final Options      dbOptions;
+    private final String       dbPath;
+    private final WriteOptions writeOptions;         // WAL disabled — hot per-line merge writes
+    private final WriteOptions durableWriteOptions;   // WAL enabled (default) — manifest/schema writes
+    private final IdExtractor  idExtractor;
     private final AtomicInteger filesCompleted = new AtomicInteger(0);
     private final AtomicLong    bytesProcessed = new AtomicLong(0);
     private int  totalFiles;
@@ -107,17 +145,20 @@ public class LogIndexer {
     // ──────────────────────────────────────────────────────────────────────
     //  Construction / lifecycle
     // ──────────────────────────────────────────────────────────────────────
-    public LogIndexer(String dbPath) throws RocksDBException {
+    public LogIndexer(String dbPath, IdExtractor idExtractor) throws RocksDBException {
         RocksDB.loadLibrary();
-        Options options = new Options()
+        this.dbPath = dbPath;
+        this.idExtractor = idExtractor;
+        this.dbOptions = new Options()
             .setCreateIfMissing(true)
             .setMergeOperator(new StringAppendOperator(','))
             .setWriteBufferSize(256L * 1024 * 1024)
             .setMaxWriteBufferNumber(4)
             .setTargetFileSizeBase(128L * 1024 * 1024)
             .setDisableAutoCompactions(true);
-        this.db           = RocksDB.open(options, dbPath);
+        this.db = RocksDB.open(dbOptions, dbPath);
         this.writeOptions = new WriteOptions().setDisableWAL(true);
+        this.durableWriteOptions = new WriteOptions();
     }
 
     public boolean hasExistingIndex() {
@@ -128,7 +169,37 @@ public class LogIndexer {
     }
 
     // ──────────────────────────────────────────────────────────────────────
-    //  TWO getLocations VARIANTS — chosen based on caller intent
+    //  Schema version / migration
+    // ──────────────────────────────────────────────────────────────────────
+    public enum SchemaCheckResult { FRESH, COMPATIBLE, REBUILT_INCOMPATIBLE }
+
+    /**
+     * Checks whether the on-disk index was built under the current key scheme.
+     * A non-empty DB with no matching version marker predates the namespaced-key
+     * scheme (or is some other mismatched version) and is destroyed and reopened
+     * empty, so it can never be silently misread as if it were compatible.
+     */
+    public SchemaCheckResult ensureSchemaCompatible() throws RocksDBException {
+        if (!hasExistingIndex()) return SchemaCheckResult.FRESH;
+
+        byte[] v = db.get(SCHEMA_VERSION_KEY);
+        if (v != null && CURRENT_SCHEMA_VERSION.equals(new String(v, StandardCharsets.UTF_8))) {
+            return SchemaCheckResult.COMPATIBLE;
+        }
+
+        db.close();
+        RocksDB.destroyDB(dbPath, dbOptions);
+        db = RocksDB.open(dbOptions, dbPath);
+        return SchemaCheckResult.REBUILT_INCOMPATIBLE;
+    }
+
+    /** Called only after a full index completes successfully — see indexDirectory(). */
+    public void writeSchemaVersion() throws RocksDBException {
+        db.put(durableWriteOptions, SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    //  Lookups
     // ──────────────────────────────────────────────────────────────────────
 
     /**
@@ -137,26 +208,47 @@ public class LogIndexer {
      * Never returns null just because the ID is frequent.
      */
     public String getLocationsCapped(String id, int cap) throws RocksDBException {
-        byte[] val = db.get(id.getBytes(StandardCharsets.UTF_8));
+        return getCapped(vKey(id), cap);
+    }
+
+    /**
+     * EXPANSION variant — used for chain-expanded bare values discovered during search.
+     * Returns null if the ID has &gt;= maxEntries locations ("too common" noise guard).
+     */
+    public String getLocations(String id, int maxEntries) throws RocksDBException {
+        return getWithGuard(vKey(id), maxEntries);
+    }
+
+    /** Typed lookup — used once an ID's named type is known, avoiding cross-type collisions. */
+    public String getLocationsTyped(String idType, String idValue, int maxEntries) throws RocksDBException {
+        return getWithGuard(tKey(idType, idValue), maxEntries);
+    }
+
+    /** Full cross-file history for a thread name (see ThreadLifecycle for session splitting). */
+    public String getThreadLocations(String threadName, int cap) throws RocksDBException {
+        return getWithGuard(thKey(threadName), cap);
+    }
+
+    /** Free-text token postings. */
+    public String getTokenLocations(String token, int cap) throws RocksDBException {
+        return getWithGuard(tokKey(token), cap);
+    }
+
+    private String getCapped(String key, int cap) throws RocksDBException {
+        byte[] val = db.get(key.getBytes(StandardCharsets.UTF_8));
         if (val == null) return null;
         int commas = 0;
         for (int i = 0; i < val.length; i++) {
             if (val[i] == ',') {
                 commas++;
-                if (commas >= cap) {
-                    return new String(val, 0, i, StandardCharsets.UTF_8);
-                }
+                if (commas >= cap) return new String(val, 0, i, StandardCharsets.UTF_8);
             }
         }
         return new String(val, StandardCharsets.UTF_8);
     }
 
-    /**
-     * EXPANSION variant — used for async/chain IDs discovered during search.
-     * Returns null if the ID has >= maxEntries locations ("too common" noise guard).
-     */
-    public String getLocations(String id, int maxEntries) throws RocksDBException {
-        byte[] val = db.get(id.getBytes(StandardCharsets.UTF_8));
+    private String getWithGuard(String key, int maxEntries) throws RocksDBException {
+        byte[] val = db.get(key.getBytes(StandardCharsets.UTF_8));
         if (val == null) return null;
         int commas = 0;
         for (byte b : val) {
@@ -169,26 +261,117 @@ public class LogIndexer {
     }
 
     // ──────────────────────────────────────────────────────────────────────
-    //  INDEXING — entry point
+    //  INDEXING — entry points
     // ──────────────────────────────────────────────────────────────────────
-    public void indexDirectory(String dirPath) throws IOException, InterruptedException {
-        File folder = new File(dirPath);
-        File[] files = folder.listFiles(
-            (dir, name) -> name.endsWith(".log") || name.endsWith(".txt"));
 
-        if (files == null || files.length == 0) {
-            System.out.println("No log files found in: " + dirPath);
+    /** Full rebuild: (re)indexes every file from byte 0, regardless of manifest state. */
+    public void indexDirectory(String dirPath) throws IOException, InterruptedException, RocksDBException {
+        File[] files = discoverFiles(dirPath);
+        if (files == null || files.length == 0) return;
+
+        List<File> all = Arrays.asList(files);
+        Map<String, Long> zeroOffsets = new HashMap<>();
+        for (File f : all) zeroOffsets.put(f.getName(), 0L);
+
+        indexFileList(all, zeroOffsets);
+        compactAndFinish();
+    }
+
+    /**
+     * Incremental indexing (default path): compares each file's (size, mtime)
+     * against the manifest recorded on the previous run. Unchanged files are
+     * skipped entirely; new files are indexed from byte 0; grown files are
+     * indexed only from their previous size onward; files that shrank or whose
+     * size is unchanged but mtime differs are flagged for manual --reindex
+     * rather than auto-corrected. See SourceFileManifest for the full policy.
+     */
+    public void indexDirectoryIncremental(String dirPath) throws IOException, InterruptedException, RocksDBException {
+        File[] files = discoverFiles(dirPath);
+        if (files == null) return;
+
+        Map<String, SourceFileManifest.FileRecord> previous = SourceFileManifest.loadAll(db);
+        Map<String, SourceFileManifest.FileRecord> current = new LinkedHashMap<>();
+        Map<String, File> byName = new HashMap<>();
+        for (File f : files) {
+            current.put(f.getName(), new SourceFileManifest.FileRecord(f.length(), f.lastModified()));
+            byName.put(f.getName(), f);
+        }
+
+        List<SourceFileManifest.PlanEntry> plan = SourceFileManifest.classify(previous, current);
+
+        List<File> toIndex = new ArrayList<>();
+        Map<String, Long> startOffsets = new HashMap<>();
+        long newCount = 0, grownCount = 0, unchangedCount = 0, deletedCount = 0, anomalousCount = 0;
+
+        for (SourceFileManifest.PlanEntry e : plan) {
+            switch (e.status()) {
+                case NEW -> {
+                    newCount++;
+                    toIndex.add(byName.get(e.fileName()));
+                    startOffsets.put(e.fileName(), 0L);
+                }
+                case GROWN -> {
+                    grownCount++;
+                    toIndex.add(byName.get(e.fileName()));
+                    startOffsets.put(e.fileName(), e.previous().size());
+                }
+                case UNCHANGED -> unchangedCount++;
+                case DELETED -> {
+                    deletedCount++;
+                    SourceFileManifest.remove(db, durableWriteOptions, e.fileName());
+                    System.out.printf("  [Deleted] %s - manifest entry removed (any stale postings are ignored safely at query time)%n", e.fileName());
+                }
+                case CHANGED_ANOMALOUS -> {
+                    anomalousCount++;
+                    System.out.printf("  [Warn] %s changed unexpectedly (shrank, or same size but different modified time). " +
+                        "Skipping automatic partial re-index - run with --reindex to rebuild cleanly.%n", e.fileName());
+                }
+            }
+        }
+
+        System.out.printf("Plan: new=%d, grown=%d, unchanged=%d, deleted=%d, anomalous=%d%n",
+            newCount, grownCount, unchangedCount, deletedCount, anomalousCount);
+
+        if (toIndex.isEmpty()) {
+            System.out.println("Nothing to index. All files unchanged.");
             return;
         }
 
-        totalFiles = files.length;
-        totalBytes = Arrays.stream(files).mapToLong(File::length).sum();
-        System.out.printf("Indexing %d files (%.1f GB)...%n",
+        indexFileList(toIndex, startOffsets);
+        compactAndFinish();
+    }
+
+    private void compactAndFinish() {
+        System.out.println("Compacting index...");
+        try { db.compactRange(); }
+        catch (RocksDBException e) { System.err.println("Compaction warning: " + e.getMessage()); }
+        System.out.println("Index ready.");
+    }
+
+    private File[] discoverFiles(String dirPath) {
+        File folder = new File(dirPath);
+        File[] files = folder.listFiles(
+            (dir, name) -> name.endsWith(".log") || name.endsWith(".txt"));
+        if (files == null || files.length == 0) {
+            System.out.println("No log files found in: " + dirPath);
+        }
+        return files;
+    }
+
+    private void indexFileList(List<File> files, Map<String, Long> startOffsets) throws InterruptedException {
+        totalFiles = files.size();
+        totalBytes = files.stream().mapToLong(File::length).sum();
+        filesCompleted.set(0);
+        bytesProcessed.set(0);
+        System.out.printf("Indexing %d file(s) (%.1f GB)...%n",
             totalFiles, totalBytes / (1024.0 * 1024 * 1024));
 
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             List<Future<?>> futures = new ArrayList<>();
-            for (File file : files) futures.add(executor.submit(() -> indexFile(file)));
+            for (File file : files) {
+                long startOffset = startOffsets.getOrDefault(file.getName(), 0L);
+                futures.add(executor.submit(() -> indexFileRange(file, startOffset)));
+            }
 
             while (true) {
                 boolean allDone = futures.stream().allMatch(Future::isDone);
@@ -208,118 +391,198 @@ public class LogIndexer {
                 }
             }
         }
-
-        System.out.println("Compacting index...");
-        try { db.compactRange(); }
-        catch (RocksDBException e) { System.err.println("Compaction warning: " + e.getMessage()); }
-        System.out.println("Index ready.");
     }
 
     // ──────────────────────────────────────────────────────────────────────
     //  Per-file indexing
     // ──────────────────────────────────────────────────────────────────────
-    private void indexFile(File file) {
+
+    private static final class FileIndexState {
+        long lastTimestampOffset;
+        long lineCount = 0;
+        long skippedNoise = 0;
+        final Map<String, StringBuilder> localMap = new HashMap<>();
+    }
+
+    /**
+     * Indexes {@code file} starting at {@code startOffset} (0 for a full index;
+     * the file's previous size for an incremental GROWN-file delta). Runs as a
+     * virtual-thread task, so it must not let any checked exception escape.
+     */
+    private void indexFileRange(File file, long startOffset) {
         boolean isHttpLog = file.getName().contains("http_request");
-        Map<String, StringBuilder> localMap = new HashMap<>();
-        long fileOffset           = 0;
-        long lastTimestampOffset  = 0;  // byte offset of the most recent timestamp line
-        long lineCount            = 0;
-        long skippedNoise         = 0;
+        FileIndexState st = new FileIndexState();
+        st.lastTimestampOffset = startOffset;
 
-        try (BufferedReader br = new BufferedReader(
-                new FileReader(file, StandardCharsets.UTF_8), 65_536)) {
-            String line;
-            while ((line = br.readLine()) != null) {
+        try (FileInputStream fis = new FileInputStream(file)) {
+            if (startOffset > 0) {
+                fis.getChannel().position(startOffset);
+            }
 
-                // ── HTTP log: skip "Before request [" duplicate lines ──────
-                if (isHttpLog && line.contains(BEFORE_REQUEST_MARKER)) {
-                    fileOffset += line.length() + 1;
-                    skippedNoise++; lineCount++;
-                    continue;
-                }
+            byte[] buf = new byte[1_048_576];
+            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(4096);
+            int bytesRead;
+            long fileOffset = startOffset;
+            long currentLineByteOffset = startOffset;
 
-                // ── Detect whether this is a timestamp line or continuation ──
-                boolean isTimestampLine = hasTimestamp(line);
+            while ((bytesRead = fis.read(buf)) != -1) {
+                int lineStart = 0;
+                for (int i = 0; i < bytesRead; i++) {
+                    if (buf[i] == '\n') {
+                        int lineEnd = (i > 0 && buf[i-1] == '\r') ? i - 1 : i;
+                        lineBuf.write(buf, lineStart, lineEnd - lineStart);
+                        String line = new String(lineBuf.toByteArray(), StandardCharsets.UTF_8);
+                        lineBuf.reset();
+                        long lineByteOffset = currentLineByteOffset;
 
-                if (!isTimestampLine) {
-                    // ────────────────────────────────────────────────────────
-                    //  CONTINUATION LINE (part of multi-line ResponseLogging,
-                    //  SQL query dump, or any other non-timestamped content)
-                    // ────────────────────────────────────────────────────────
+                        processLogLine(line, lineByteOffset, isHttpLog, file.getName(), st);
 
-                    // 1. Skip pure structural noise — no IDs possible here
-                    if (isResponseBlockNoise(line)) {
-                        fileOffset += line.length() + 1;
-                        skippedNoise++; lineCount++;
-                        continue;
+                        if (st.localMap.size() >= BATCH_FLUSH_THRESHOLD) {
+                            flushBatch(st.localMap);
+                            st.localMap.clear();
+                        }
+
+                        lineStart = i + 1;
+                        currentLineByteOffset = fileOffset + lineStart;
                     }
-
-                    // 2. Scan for IDs but record the PARENT timestamp's offset.
-                    //    This ensures TraceReconstructor reads the thread context
-                    //    correctly regardless of which body line contained the ID.
-                    String locationEntry = file.getName() + ":" + lastTimestampOffset;
-                    Matcher m = ID_PATTERN.matcher(line);
-                    while (m.find()) {
-                        String id = m.group();
-                        if (id == null || id.isEmpty()) continue;
-                        if (EPOCH_TIMESTAMP.matcher(id).matches())  { skippedNoise++; continue; }
-                        if (CALENDAR_DATE_8D.matcher(id).matches()) { skippedNoise++; continue; }
-                        localMap.computeIfAbsent(id, k -> new StringBuilder())
-                                .append(",").append(locationEntry);
-                    }
-
-                    fileOffset += line.length() + 1;
-                    lineCount++;
-
-                    if (localMap.size() >= BATCH_FLUSH_THRESHOLD) {
-                        flushBatch(localMap);
-                        localMap.clear();
-                    }
-                    continue;
                 }
-
-                // ────────────────────────────────────────────────────────────
-                //  TIMESTAMP LINE — normal processing path
-                // ────────────────────────────────────────────────────────────
-                lastTimestampOffset = fileOffset; // update parent offset tracker
-
-                // Choose what to scan (http_request: URL only; los-log: full line)
-                String scanTarget;
-                if (isHttpLog) {
-                    Matcher um = HTTP_URL_EXTRACT.matcher(line);
-                    scanTarget = um.find() ? um.group(1) : line;
-                } else {
-                    scanTarget = line;
+                if (lineStart < bytesRead) {
+                    lineBuf.write(buf, lineStart, bytesRead - lineStart);
                 }
+                fileOffset += bytesRead;
+            }
 
-                String locationEntry = file.getName() + ":" + fileOffset;
-                Matcher m = ID_PATTERN.matcher(scanTarget);
-                while (m.find()) {
-                    String id = m.group();
-                    if (id == null || id.isEmpty()) continue;
-                    if (EPOCH_TIMESTAMP.matcher(id).matches())  { skippedNoise++; continue; }
-                    if (CALENDAR_DATE_8D.matcher(id).matches()) { skippedNoise++; continue; }
-                    localMap.computeIfAbsent(id, k -> new StringBuilder())
-                            .append(",").append(locationEntry);
-                }
-
-                fileOffset += line.length() + 1;
-                lineCount++;
-
-                if (localMap.size() >= BATCH_FLUSH_THRESHOLD) {
-                    flushBatch(localMap);
-                    localMap.clear();
-                }
+            // Handle last line without trailing newline
+            if (lineBuf.size() > 0) {
+                String line = new String(lineBuf.toByteArray(), StandardCharsets.UTF_8);
+                processLogLine(line, currentLineByteOffset, isHttpLog, file.getName(), st);
             }
         } catch (IOException e) {
             System.err.println("Error reading " + file.getName() + ": " + e.getMessage());
         }
 
-        if (!localMap.isEmpty()) flushBatch(localMap);
+        if (!st.localMap.isEmpty()) flushBatch(st.localMap);
+
+        try {
+            SourceFileManifest.put(db, durableWriteOptions, file.getName(),
+                new SourceFileManifest.FileRecord(file.length(), file.lastModified()));
+        } catch (RocksDBException e) {
+            System.err.println("Manifest write warning for " + file.getName() + ": " + e.getMessage());
+        }
+
         filesCompleted.incrementAndGet();
-        bytesProcessed.addAndGet(file.length());
-        System.out.printf("  [Done] %-45s  lines=%,d  noise=%,d%n",
-            file.getName(), lineCount, skippedNoise);
+        bytesProcessed.addAndGet(Math.max(0, file.length() - startOffset));
+
+        String fromSuffix = startOffset > 0 ? String.format("  (delta from offset %,d)", startOffset) : "";
+        System.out.printf("  [Done] %-45s  lines=%,d  noise=%,d%s%n",
+            file.getName(), st.lineCount, st.skippedNoise, fromSuffix);
+    }
+
+    /** Everything that happens once a single physical line has been read, for either a full or delta pass. */
+    private void processLogLine(String line, long lineByteOffset, boolean isHttpLog, String fileName, FileIndexState st) {
+        // ── HTTP log: skip "Before request [" duplicate lines ──
+        if (isHttpLog && line.contains(BEFORE_REQUEST_MARKER)) {
+            st.skippedNoise++; st.lineCount++;
+            return;
+        }
+
+        boolean isTimestampLine = hasTimestamp(line);
+
+        if (!isTimestampLine) {
+            if (isResponseBlockNoise(line)) {
+                st.skippedNoise++; st.lineCount++;
+                return;
+            }
+            // Continuation/body lines (e.g. large ResponseLogging JSON blobs) only get
+            // the cheap generic scan, not the ~60-pattern named/typed extraction below —
+            // running that many regexes against multi-KB body lines is the dominant
+            // indexing cost and named types are meant to disambiguate human-authored
+            // message phrasing, which lives on timestamp lines, not raw JSON dumps.
+            String locationEntry = fileName + ":" + st.lastTimestampOffset;
+            extractGenericIds(line, locationEntry, st);
+            st.lineCount++;
+            return;
+        }
+
+        // ── TIMESTAMP LINE ───────────────────────────────────
+        st.lastTimestampOffset = lineByteOffset;
+        String locationEntry = fileName + ":" + lineByteOffset;
+
+        String scanTarget;
+        if (isHttpLog) {
+            Matcher um = HTTP_URL_EXTRACT.matcher(line);
+            scanTarget = um.find() ? um.group(1) : line;
+        } else {
+            scanTarget = line;
+        }
+
+        Set<String> written = extractGenericIds(scanTarget, locationEntry, st);
+
+        if (!isHttpLog) {
+            indexTypedThreadAndTokens(line, locationEntry, st, written);
+        }
+
+        st.lineCount++;
+    }
+
+    /** Generic UUID/numeric-ID/app-number scan (unchanged pattern) -> bare "V" namespace only. */
+    private Set<String> extractGenericIds(String scanTarget, String locationEntry, FileIndexState st) {
+        Set<String> found = new HashSet<>();
+        Matcher m = ID_PATTERN.matcher(scanTarget);
+        while (m.find()) {
+            String id = m.group();
+            if (id == null || id.isEmpty()) continue;
+            if (EPOCH_TIMESTAMP.matcher(id).matches())  { st.skippedNoise++; continue; }
+            if (CALENDAR_DATE_8D.matcher(id).matches()) { st.skippedNoise++; continue; }
+            if (found.add(id)) {
+                st.localMap.computeIfAbsent(vKey(id), k -> new StringBuilder()).append(",").append(locationEntry);
+            }
+        }
+        return found;
+    }
+
+    /** Named/typed ID extraction only (used for continuation/body lines — no thread bracket to key off). */
+    private void indexTypedIdsOnly(String text, String locationEntry, FileIndexState st, Set<String> alreadyWrittenValues) {
+        for (ExtractedId extracted : idExtractor.extract(text)) {
+            String value = extracted.idValue();
+            if (alreadyWrittenValues.add(value)) {
+                st.localMap.computeIfAbsent(vKey(value), k -> new StringBuilder()).append(",").append(locationEntry);
+            }
+            st.localMap.computeIfAbsent(tKey(extracted.idType(), value), k -> new StringBuilder()).append(",").append(locationEntry);
+        }
+    }
+
+    /** Named/typed ID extraction + thread-history + free-text token indexing, for timestamp lines. */
+    private void indexTypedThreadAndTokens(String line, String locationEntry, FileIndexState st, Set<String> alreadyWrittenValues) {
+        LineHeader header = parseLineHeader(line);
+        if (header == null) return;
+
+        if (!header.thread().isEmpty()) {
+            st.localMap.computeIfAbsent(thKey(header.thread()), k -> new StringBuilder()).append(",").append(locationEntry);
+        }
+
+        indexTypedIdsOnly(header.loggerAndMessage(), locationEntry, st, alreadyWrittenValues);
+
+        for (String token : Tokenizer.tokenize(header.loggerAndMessage())) {
+            st.localMap.computeIfAbsent(tokKey(token), k -> new StringBuilder()).append(",").append(locationEntry);
+        }
+    }
+
+    private record LineHeader(String thread, String loggerAndMessage) {}
+
+    /**
+     * Bracket-based thread/message split, mirroring TraceReconstructor.parseLine:
+     *   2026-05-19 21:00:03,286 INFO  [Default Executor-thread-12388] Logger: Msg
+     */
+    private static LineHeader parseLineHeader(String line) {
+        if (line.length() < 25) return null;
+        int bracketOpen = line.indexOf('[', 23);
+        if (bracketOpen < 0) return null;
+        int bracketClose = line.indexOf(']', bracketOpen + 1);
+        if (bracketClose < 0) return null;
+        String thread = line.substring(bracketOpen + 1, bracketClose);
+        String rest = (bracketClose + 2 < line.length()) ? line.substring(bracketClose + 2) : "";
+        return new LineHeader(thread, rest);
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -368,6 +631,8 @@ public class LogIndexer {
 
     public void close() {
         writeOptions.close();
+        durableWriteOptions.close();
         db.close();
+        dbOptions.close();
     }
 }

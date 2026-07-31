@@ -11,6 +11,11 @@ target/
 
 # ─── RocksDB index data (generated at runtime, never commit) ────────────────
 log_index_data/
+testdata/
+
+# ─── Generated reports / build artifacts ─────────────────────────────────────
+logflow-report-*.html
+dependency-reduced-pom.xml
 
 # ─── Log files (input data, not source code) ────────────────────────────────
 *.log
